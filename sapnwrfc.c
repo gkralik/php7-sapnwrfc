@@ -338,6 +338,14 @@ static void sapnwrfc_open_connection(sapnwrfc_connection_object *intern, HashTab
         }
     } ZEND_HASH_FOREACH_END();
 
+    intern->rfc_login_params_len = i;
+
+    if (i == 0) {
+        zend_throw_exception(sapnwrfc_connection_exception_ce, "No valid (string) connection parameters given", 0);
+
+        return;
+    }
+
     intern->rfc_handle = RfcOpenConnection(intern->rfc_login_params, intern->rfc_login_params_len, &error_info);
 
     if (!intern->rfc_handle) {
@@ -509,6 +517,13 @@ PHP_METHOD(Connection, getAttributes)
     zend_restore_error_handling(&zeh);
 
     intern = SAPNWRFC_CONNECTION_OBJ_P(getThis());
+
+    if (intern->rfc_handle == NULL) {
+        zend_throw_exception(sapnwrfc_connection_exception_ce, "Failed to get connection attributes: connection closed.", 0);
+
+        RETURN_NULL();
+    }
+
     rc = RfcGetConnectionAttributes(intern->rfc_handle, &attributes, &error_info);
     if (rc != RFC_OK) {
         sapnwrfc_throw_connection_exception(error_info, "Could not fetch connection attributes");
@@ -549,7 +564,7 @@ PHP_METHOD(Connection, getAttributes)
 #endif
 
 #ifdef HAVE_RFC_ATTRIBUTES_PARTNERIPV6
-    add_assoc_str(return_value, "partnerIPv6", sapuc_to_zend_string(attributes.partnerIP));
+    add_assoc_str(return_value, "partnerIPv6", sapuc_to_zend_string(attributes.partnerIPv6));
 #else
     add_assoc_null(return_value, "partnerIPv6");
 #endif
@@ -568,6 +583,13 @@ PHP_METHOD(Connection, ping)
     zend_restore_error_handling(&zeh);
 
     intern = SAPNWRFC_CONNECTION_OBJ_P(getThis());
+
+    if (intern->rfc_handle == NULL) {
+        zend_throw_exception(sapnwrfc_connection_exception_ce, "Failed to ping: connection closed.", 0);
+
+        RETURN_NULL();
+    }
+
     rc = RfcPing(intern->rfc_handle, &error_info);
     if (rc != RFC_OK) {
         sapnwrfc_throw_connection_exception(error_info, "Failed to ping connection");
@@ -585,6 +607,7 @@ PHP_METHOD(Connection, getFunction)
     zend_error_handling zeh;
     zend_string *function_name;
     zend_string *parameter_name;
+    zend_bool invalidate_cache = 0;
     zval zv_true;
     unsigned i;
 
@@ -596,7 +619,7 @@ PHP_METHOD(Connection, getFunction)
 
     zend_replace_error_handling(EH_THROW, NULL, &zeh);
 
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "S", &function_name) == FAILURE) {
+    if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|b", &function_name, &invalidate_cache) == FAILURE) {
         zend_restore_error_handling(&zeh);
 
         return;
@@ -605,8 +628,14 @@ PHP_METHOD(Connection, getFunction)
 
     intern = SAPNWRFC_CONNECTION_OBJ_P(getThis());
 
-    // clear the function desc cache before looking up the function if requested
-    if (!intern->use_function_desc_cache) {
+    if (intern->rfc_handle == NULL) {
+        zend_throw_exception(sapnwrfc_connection_exception_ce, "Failed to get function: connection closed.", 0);
+
+        RETURN_NULL();
+    }
+
+    // clear the function desc cache if the connection disables caching or the caller requests invalidation
+    if (!intern->use_function_desc_cache || invalidate_cache) {
         (void) rfc_clear_function_desc_cache(function_name, intern->system_id);
         // if clearing the cache did not work, we just try to continue anyway...
     }
@@ -633,7 +662,7 @@ PHP_METHOD(Connection, getFunction)
     // add a 'name' property to the function object. this helps to identify the object
     // when dumping it with var_dump()
 #if PHP_VERSION_ID >= 80000
-    zend_update_property_str(sapnwrfc_function_ce, Z_OBJ_P(return_value), "name", sizeof("name")-1, zend_string_copy(function_name));
+    zend_update_property_str(sapnwrfc_function_ce, Z_OBJ_P(return_value), "name", sizeof("name")-1, function_name);
 #else
     add_property_str(return_value, "name", zend_string_copy(function_name));
 #endif
@@ -643,6 +672,7 @@ PHP_METHOD(Connection, getFunction)
     if (rc != RFC_OK) {
         sapnwrfc_throw_function_exception(error_info, "Failed to get parameter count for function %s", ZSTR_VAL(func_intern->name));
 
+        zval_ptr_dtor(return_value);
         RETURN_NULL();
     }
 
@@ -654,6 +684,7 @@ PHP_METHOD(Connection, getFunction)
         if (rc != RFC_OK) {
             sapnwrfc_throw_function_exception(error_info, "Failed to get parameter description for function %s", ZSTR_VAL(func_intern->name));
 
+            zval_ptr_dtor(return_value);
             RETURN_NULL();
         }
 
@@ -743,7 +774,7 @@ PHP_METHOD(Connection, setTraceLevel)
     zend_error_handling zeh;
     RFC_ERROR_INFO error_info;
     RFC_RC rc = RFC_OK;
-    unsigned int level;
+    zend_long level;
 
     zend_replace_error_handling(EH_THROW, NULL, &zeh);
     if (zend_parse_parameters(ZEND_NUM_ARGS(), "l", &level) == FAILURE) {
@@ -759,7 +790,7 @@ PHP_METHOD(Connection, setTraceLevel)
         return;
     }
 
-    rc = RfcSetTraceLevel(NULL, NULL, level, &error_info);
+    rc = RfcSetTraceLevel(NULL, NULL, (unsigned int)level, &error_info);
     if (rc != RFC_OK) {
         sapnwrfc_throw_connection_exception(error_info, "Failed to set trace level");
 
@@ -832,6 +863,7 @@ PHP_METHOD(RemoteFunction, invoke)
     RFC_FUNCTION_HANDLE function_handle;
     RFC_PARAMETER_DESC parameter_desc;
     int is_active;
+    int is_valid;
     unsigned int i = 0;
     HashTable *in_parameters_hash = NULL;
     HashTable *options_hash = NULL;
@@ -853,9 +885,16 @@ PHP_METHOD(RemoteFunction, invoke)
 
     intern = SAPNWRFC_FUNCTION_OBJ_P(getThis());
 
+    rc = RfcIsConnectionHandleValid(intern->rfc_handle, &is_valid, &error_info);
+    if (rc != RFC_OK || is_valid == 0) {
+        sapnwrfc_throw_function_exception_ex("Failed to invoke function %s: connection closed.", ZSTR_VAL(intern->name));
+
+        RETURN_NULL();
+    }
+
     // create the function handle
     function_handle = RfcCreateFunction(intern->function_desc_handle, &error_info);
-    if (rc != RFC_OK) {
+    if (function_handle == NULL) {
         sapnwrfc_throw_function_exception(error_info, "Failed to create function handle");
 
         RETURN_NULL();
@@ -965,6 +1004,7 @@ PHP_METHOD(RemoteFunction, invoke)
             sapnwrfc_throw_function_exception(error_info, "Failed to get parameter description for function %s", ZSTR_VAL(intern->name));
             RfcDestroyFunction(function_handle, &error_info);
 
+            zval_ptr_dtor(return_value);
             RETURN_NULL();
         }
 
@@ -974,6 +1014,7 @@ PHP_METHOD(RemoteFunction, invoke)
             sapnwrfc_throw_function_exception(error_info, "Failed to get parameter status");
             RfcDestroyFunction(function_handle, &error_info);
 
+            zval_ptr_dtor(return_value);
             RETURN_NULL();
         }
 
@@ -994,6 +1035,7 @@ PHP_METHOD(RemoteFunction, invoke)
                     zend_string_release(tmp);
                     RfcDestroyFunction(function_handle, &error_info);
                     // getting the parameter failed; an exception has been thrown
+                    zval_ptr_dtor(return_value);
                     RETURN_NULL();
                 }
 
@@ -1057,7 +1099,7 @@ PHP_METHOD(RemoteFunction, isParameterActive)
 
     rc = RfcIsConnectionHandleValid(intern->rfc_handle, &is_valid, &error_info);
     if (rc != RFC_OK || is_valid == 0) {
-        sapnwrfc_throw_function_exception_ex("Failed to set status of parameter %s: connection closed.", ZSTR_VAL(parameter_name));
+        sapnwrfc_throw_function_exception_ex("Failed to get status of parameter %s: connection closed.", ZSTR_VAL(parameter_name));
 
         RETURN_NULL();
     }
@@ -1113,7 +1155,7 @@ PHP_METHOD(RemoteFunction, getName)
 
     intern = SAPNWRFC_FUNCTION_OBJ_P(getThis());
 
-    RETURN_STR(intern->name);
+    RETURN_STR_COPY(intern->name);
 }
 
 static void register_sapnwrfc_connection_object()

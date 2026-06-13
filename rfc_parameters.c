@@ -261,19 +261,20 @@ rfc_set_value_return_t rfc_set_float_value(DATA_CONTAINER_HANDLE h, SAP_UC *name
         value = Z_REFVAL_P(value);
     }
 
-    // if argument type is int, try to convert to double
-    if (Z_TYPE_P(value) == IS_LONG) {
-        convert_to_double(value);
-    }
+    RFC_FLOAT float_value;
 
-    if (Z_TYPE_P(value) != IS_DOUBLE) {
+    if (Z_TYPE_P(value) == IS_LONG) {
+        float_value = (RFC_FLOAT)Z_LVAL_P(value);
+    } else if (Z_TYPE_P(value) == IS_DOUBLE) {
+        float_value = (RFC_FLOAT)Z_DVAL_P(value);
+    } else {
         zname = sapuc_to_zend_string(name);
         zend_type_error("Failed to set FLOAT parameter \"%s\". Expected int or double, %s given", ZSTR_VAL(zname), zend_zval_type_name(value));
         zend_string_release(zname);
         return RFC_SET_VALUE_ERROR;
     }
 
-    rc = RfcSetFloat(h, name, (RFC_FLOAT)Z_DVAL_P(value), &error_info);
+    rc = RfcSetFloat(h, name, float_value, &error_info);
 
     if (rc != RFC_OK) {
         zname = sapuc_to_zend_string(name);
@@ -297,13 +298,16 @@ rfc_set_value_return_t rfc_set_bcd_decfloat_value(DATA_CONTAINER_HANDLE h, SAP_U
         value = Z_REFVAL_P(value);
     }
 
-    // if argument type is int or double, convert to string
-    if (Z_TYPE_P(value) == IS_LONG || Z_TYPE_P(value) == IS_DOUBLE) {
-        convert_to_string(value);
-    }
-
-    // if the value is still not a string, error out
-    if (Z_TYPE_P(value) != IS_STRING) {
+    if (Z_TYPE_P(value) == IS_STRING) {
+        value_u = zval_to_sapuc(value);
+    } else if (Z_TYPE_P(value) == IS_LONG || Z_TYPE_P(value) == IS_DOUBLE) {
+        // convert to string via a local copy to avoid mutating the caller's zval
+        zval tmp;
+        ZVAL_COPY_VALUE(&tmp, value);
+        convert_to_string(&tmp);
+        value_u = zval_to_sapuc(&tmp);
+        zval_ptr_dtor(&tmp);
+    } else {
         zname = sapuc_to_zend_string(name);
         zend_type_error("Failed to set BCD/DECFLOAT parameter \"%s\". Expected int or double or string, %s given", ZSTR_VAL(zname), zend_zval_type_name(value));
         zend_string_release(zname);
@@ -311,8 +315,6 @@ rfc_set_value_return_t rfc_set_bcd_decfloat_value(DATA_CONTAINER_HANDLE h, SAP_U
         return RFC_SET_VALUE_ERROR;
     }
 
-    // set the parameter
-    value_u = zval_to_sapuc(value);
     rc = RfcSetString(h, name, value_u, strlenU(value_u), &error_info);
     free((char *)value_u);
 
@@ -412,9 +414,9 @@ rfc_set_value_return_t rfc_set_int2_value(DATA_CONTAINER_HANDLE h, SAP_UC *name,
         return RFC_SET_VALUE_ERROR;
     }
 
-    if (Z_LVAL_P(value) > 32767 || Z_LVAL_P(value) < -32767) {
+    if (Z_LVAL_P(value) > 32767 || Z_LVAL_P(value) < -32768) {
         zname = sapuc_to_zend_string(name);
-        sapnwrfc_throw_function_exception_ex("Failed to set INT2 parameter \"%s\", out of range (-32767 - 32767)", ZSTR_VAL(zname));
+        sapnwrfc_throw_function_exception_ex("Failed to set INT2 parameter \"%s\", out of range (-32768 - 32767)", ZSTR_VAL(zname));
         zend_string_release(zname);
         return RFC_SET_VALUE_ERROR;
     }
@@ -595,7 +597,6 @@ rfc_set_value_return_t rfc_set_table_row(RFC_STRUCTURE_HANDLE row, zval *value, 
             return RFC_SET_VALUE_ERROR;
         }
 
-        memcpy(field_desc.name, field_name_u, strlenU(field_name_u));
         free((char *)field_name_u);
 
         if (rfc_set_field_value(row, field_desc, val) == RFC_SET_VALUE_ERROR) {
@@ -911,12 +912,28 @@ zval rfc_get_table_value(DATA_CONTAINER_HANDLE h, SAP_UC *name, unsigned char rt
 
     array_init(&value);
     for(i = 0; i < table_len; i++) {
-        RfcMoveTo(h, i, NULL);
-        line_handle = RfcGetCurrentRow(h, NULL);
+        rc = RfcMoveTo(h, i, &error_info);
+        if (rc != RFC_OK) {
+            sapnwrfc_throw_function_exception(error_info, "Failed to move to row %u in TABLE parameter \"%s\"", i, ZSTR_VAL(zname));
+            zval_ptr_dtor(&value);
+            ZVAL_NULL(&value);
+            zend_string_release(zname);
+            return value;
+        }
+
+        line_handle = RfcGetCurrentRow(h, &error_info);
+        if (line_handle == NULL) {
+            sapnwrfc_throw_function_exception(error_info, "Failed to get row %u in TABLE parameter \"%s\"", i, ZSTR_VAL(zname));
+            zval_ptr_dtor(&value);
+            ZVAL_NULL(&value);
+            zend_string_release(zname);
+            return value;
+        }
 
         line_value = rfc_get_table_line(line_handle, zname, rtrim_enabled);
         if (ZVAL_IS_NULL(&line_value)) {
             // error; exception has been thrown
+            zval_ptr_dtor(&value);
             ZVAL_NULL(&value);
             zend_string_release(zname);
             return value;
@@ -1017,6 +1034,15 @@ zval rfc_get_bcd_decfloat_value(DATA_CONTAINER_HANDLE h, SAP_UC *name, unsigned 
             ZVAL_NULL(&value);
             return value;
         }
+    } else if (rc != RFC_OK) {
+        free(buf);
+
+        zname = sapuc_to_zend_string(name);
+        sapnwrfc_throw_function_exception(error_info, "Failed to get BCD/DECFLOAT parameter \"%s\"", ZSTR_VAL(zname));
+        zend_string_release(zname);
+
+        ZVAL_NULL(&value);
+        return value;
     }
 
     value = sapuc_to_zval_len(buf, result_len);
@@ -1066,7 +1092,7 @@ zval rfc_get_int1_value(DATA_CONTAINER_HANDLE h, SAP_UC *name)
         return value;
     }
 
-    ZVAL_LONG(&value, (int)buf);
+    ZVAL_LONG(&value, (zend_long)buf);
 
     return value;
 }
@@ -1089,7 +1115,7 @@ zval rfc_get_int2_value(DATA_CONTAINER_HANDLE h, SAP_UC *name)
         return value;
     }
 
-    ZVAL_LONG(&value, (int)buf);
+    ZVAL_LONG(&value, (zend_long)buf);
 
     return value;
 }
@@ -1113,7 +1139,7 @@ zval rfc_get_int8_value(DATA_CONTAINER_HANDLE h, SAP_UC *name)
         return value;
     }
 
-    ZVAL_LONG(&value, (int)buf);
+    ZVAL_LONG(&value, (zend_long)buf);
 
     return value;
 }
@@ -1267,6 +1293,7 @@ zval rfc_get_table_line(RFC_STRUCTURE_HANDLE line, zend_string *param_name, unsi
         if (rc != RFC_OK) {
             sapnwrfc_throw_function_exception(error_info, "Failed to get TABLE line field description for parameter \"%s\"", ZSTR_VAL(param_name));
 
+            zval_ptr_dtor(&value);
             ZVAL_NULL(&value);
             return value;
         }
@@ -1274,6 +1301,7 @@ zval rfc_get_table_line(RFC_STRUCTURE_HANDLE line, zend_string *param_name, unsi
         field_value = rfc_get_field_value(line, field_desc, rtrim_enabled);
         if (ZVAL_IS_NULL(&field_value)) {
             // error; exception has been thrown
+            zval_ptr_dtor(&value);
             ZVAL_NULL(&value);
             return value;
         }
@@ -1415,6 +1443,7 @@ zval rfc_get_parameter_value(RFC_FUNCTION_HANDLE function_handle,
                 sapnwrfc_throw_function_exception(error_info, "Failed to get TABLE handle for parameter \"%s\"", ZSTR_VAL(name));
 
                 ZVAL_NULL(&value);
+                return value;
             }
             value = rfc_get_table_value(table_handle, parameter_name_u, rtrim_enabled);
             break;
@@ -1493,11 +1522,13 @@ static int rfc_describe_type(RFC_TYPE_DESC_HANDLE type_desc_handle, zval *type_d
     for (unsigned int field_idx = 0; field_idx < field_count; field_idx++) {
         rc = RfcGetFieldDescByIndex(type_desc_handle, field_idx, &field_desc, &error_info);
         if (rc != RFC_OK) {
+            zval_ptr_dtor(type_description);
             return -1;
         }
 
         // wrap the field description in an array
         if (rfc_wrap_field_description(field_desc, &field_description) == -1) {
+            zval_ptr_dtor(type_description);
             return -1;
         }
 
@@ -1530,6 +1561,7 @@ static int rfc_wrap_parameter_description(RFC_PARAMETER_DESC parameter_desc, zva
     // for structures and tables, there is additional type information available
     if (parameter_desc.typeDescHandle) {
         if (rfc_describe_type(parameter_desc.typeDescHandle, &type_description) == -1) {
+            zval_ptr_dtor(parameter_description);
             return -1;
         }
 
@@ -1556,6 +1588,7 @@ static int rfc_wrap_field_description(RFC_FIELD_DESC field_desc, zval *type_desc
     // if this field is a complex type, describe it
     if (field_desc.typeDescHandle) {
         if (rfc_describe_type(field_desc.typeDescHandle, &type_def) == -1) {
+            zval_ptr_dtor(type_description);
             return -1;
         }
 
@@ -1584,14 +1617,16 @@ int rfc_describe_function_interface(RFC_FUNCTION_DESC_HANDLE function_desc_handl
     array_init(function_description);
 
     // loop over the parameters and get type information
-    for (int param_idx = 0; param_idx < param_count; param_idx++) {
+    for (unsigned int param_idx = 0; param_idx < param_count; param_idx++) {
         rc = RfcGetParameterDescByIndex(function_desc_handle, param_idx, &parameter_desc, &error_info);
         if (rc != RFC_OK) {
+            zval_ptr_dtor(function_description);
             return -1;
         }
 
         // wrap the type information in an array
         if (rfc_wrap_parameter_description(parameter_desc, &parameter_description) == -1) {
+            zval_ptr_dtor(function_description);
             return -1;
         }
 
