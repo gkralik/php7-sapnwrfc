@@ -915,7 +915,7 @@ zval rfc_get_table_value(DATA_CONTAINER_HANDLE h, SAP_UC *name, unsigned char rt
         line_handle = RfcGetCurrentRow(h, NULL);
 
         line_value = rfc_get_table_line(line_handle, zname, rtrim_enabled);
-        if (ZVAL_IS_NULL(&line_value)) {
+        if (Z_ISNULL(line_value)) {
             // error; exception has been thrown
             ZVAL_NULL(&value);
             zend_string_release(zname);
@@ -1272,7 +1272,7 @@ zval rfc_get_table_line(RFC_STRUCTURE_HANDLE line, zend_string *param_name, unsi
         }
 
         field_value = rfc_get_field_value(line, field_desc, rtrim_enabled);
-        if (ZVAL_IS_NULL(&field_value)) {
+        if (Z_ISNULL(field_value)) {
             // error; exception has been thrown
             ZVAL_NULL(&value);
             return value;
